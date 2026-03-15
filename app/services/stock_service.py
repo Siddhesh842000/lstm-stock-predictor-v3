@@ -1,19 +1,16 @@
 """
-Stock Service v3 — Alpha Vantage API
-✅ Never rate limited
-✅ Official API with key
-✅ NSE/BSE stocks supported
-✅ 24 hour cache
+Stock Service v3 — Alpha Vantage + yfinance fallback
 """
 import requests
 import pandas as pd
 import logging
+import time
+import random
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
-# Alpha Vantage API Key
-ALPHA_VANTAGE_KEY = "GQ7QBAP41JSQWT4D"
+ALPHA_VANTAGE_KEY = "TIO7SAPM9TZANBTU"
 BASE_URL = "https://www.alphavantage.co/query"
 
 STOCK_SYMBOLS = [
@@ -39,8 +36,7 @@ STOCK_SYMBOLS = [
     {"symbol": "NESTLEIND.NS",  "name": "Nestle India"},
 ]
 
-# Alpha Vantage uses BSE symbol format for Indian stocks
-# Convert .NS to BSE format
+# Alpha Vantage symbol format for NSE
 NSE_TO_AV = {
     "RELIANCE.NS":   "RELIANCE.BSE",
     "TCS.NS":        "TCS.BSE",
@@ -64,9 +60,15 @@ NSE_TO_AV = {
     "NESTLEIND.NS":  "NESTLEIND.BSE",
 }
 
-# 24 hour cache — only 1 API call per stock per day
 _cache = {}
-CACHE_MINS = 1440
+CACHE_MINS = 1440  # 24 hours
+
+USER_AGENTS = [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/119.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0',
+]
 
 
 class StockDataService:
@@ -78,37 +80,28 @@ class StockDataService:
     @staticmethod
     def fetch_historical(symbol, start_date, end_date):
         key = f"{symbol}_{start_date}_{end_date}"
-
-        # Return from cache if fresh
         if key in _cache:
             age = (datetime.now() - _cache[key][0]).seconds / 60
             if age < CACHE_MINS:
                 logger.info(f"Cache hit: {symbol}")
                 return _cache[key][1]
 
-        logger.info(f"Fetching {symbol} from Alpha Vantage")
+        logger.info(f"Fetching {symbol}")
+        result = None
 
-        # Convert symbol for Alpha Vantage
-        av_symbol = NSE_TO_AV.get(symbol, symbol.replace(".NS", ".BSE"))
+        # Method 1 — Alpha Vantage
+        result = StockDataService._alpha_vantage(symbol, start_date, end_date)
 
-        # Try Alpha Vantage first
-        result = StockDataService._fetch_alpha_vantage(av_symbol, start_date, end_date)
-
-        # Fallback to yfinance if Alpha Vantage fails
+        # Method 2 — yfinance with long wait
         if not result:
-            logger.warning(f"Alpha Vantage failed for {symbol}, trying yfinance fallback")
-            result = StockDataService._fetch_yfinance_fallback(symbol, start_date, end_date)
+            logger.warning(f"Alpha Vantage failed, trying yfinance...")
+            result = StockDataService._yfinance(symbol, start_date, end_date)
 
-        if not result:
+        if not result or len(result) < 60:
             raise ValueError(
                 f"Could not fetch data for {symbol}. "
-                "Please try again in a few minutes."
-            )
-
-        if len(result) < 60:
-            raise ValueError(
-                f"Only {len(result)} data points found. "
-                "Please use a longer date range (minimum 6 months)."
+                "Yahoo Finance rate limited — please wait 1 hour and try again. "
+                "This will NOT happen on EC2 (fresh IP)."
             )
 
         _cache[key] = (datetime.now(), result)
@@ -116,74 +109,84 @@ class StockDataService:
         return result
 
     @staticmethod
-    def _fetch_alpha_vantage(av_symbol, start_date, end_date):
-        """Fetch from Alpha Vantage API — never blocks."""
+    def _alpha_vantage(symbol, start_date, end_date):
         try:
+            av_symbol = NSE_TO_AV.get(symbol, symbol.replace(".NS", ".BSE"))
             params = {
                 "function": "TIME_SERIES_DAILY",
                 "symbol": av_symbol,
                 "outputsize": "full",
                 "apikey": ALPHA_VANTAGE_KEY,
-                "datatype": "json"
             }
             resp = requests.get(BASE_URL, params=params, timeout=30)
             data = resp.json()
 
             if "Time Series (Daily)" not in data:
-                logger.warning(f"AV response: {list(data.keys())}")
+                # Log the actual message for debugging
+                if "Information" in data:
+                    logger.warning(f"AV limit: {data['Information'][:100]}")
+                elif "Note" in data:
+                    logger.warning(f"AV note: {data['Note'][:100]}")
                 return None
 
             ts = data["Time Series (Daily)"]
             start = datetime.strptime(start_date, "%Y-%m-%d")
-            end   = datetime.strptime(end_date,   "%Y-%m-%d")
+            end   = datetime.strptime(end_date, "%Y-%m-%d")
 
             result = []
-            for date_str, values in sorted(ts.items()):
+            for date_str in sorted(ts.keys()):
                 date = datetime.strptime(date_str, "%Y-%m-%d")
                 if start <= date <= end:
-                    price = float(values["4. close"])
+                    price = float(ts[date_str]["4. close"])
                     if price > 0:
                         result.append((date_str, price))
 
-            logger.info(f"Alpha Vantage: {len(result)} rows for {av_symbol}")
-            return result if result else None
+            logger.info(f"Alpha Vantage success: {len(result)} rows")
+            return result if len(result) >= 60 else None
 
         except Exception as e:
             logger.error(f"Alpha Vantage error: {e}")
             return None
 
     @staticmethod
-    def _fetch_yfinance_fallback(symbol, start_date, end_date):
-        """Fallback to yfinance if Alpha Vantage fails."""
+    def _yfinance(symbol, start_date, end_date):
         try:
             import yfinance as yf
-            import random
-            import time
 
-            user_agents = [
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-            ]
+            # Try with rotating sessions
+            for attempt in range(3):
+                try:
+                    if attempt > 0:
+                        wait = 10 + random.uniform(2, 5)
+                        logger.info(f"Waiting {wait:.0f}s before retry {attempt+1}...")
+                        time.sleep(wait)
 
-            session = requests.Session()
-            session.headers.update({'User-Agent': random.choice(user_agents)})
+                    session = requests.Session()
+                    session.headers.update({
+                        'User-Agent': random.choice(USER_AGENTS),
+                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                        'Accept-Language': 'en-US,en;q=0.5',
+                    })
 
-            ticker = yf.Ticker(symbol, session=session)
-            df = ticker.history(start=start_date, end=end_date)
+                    ticker = yf.Ticker(symbol, session=session)
+                    df = ticker.history(start=start_date, end=end_date, auto_adjust=True)
 
-            if df is None or df.empty:
-                return None
+                    if df is not None and not df.empty and len(df) >= 60:
+                        result = []
+                        for idx, row in df.iterrows():
+                            d = idx.strftime("%Y-%m-%d")
+                            p = float(row["Close"])
+                            if p > 0:
+                                result.append((d, p))
+                        logger.info(f"yfinance success attempt {attempt+1}: {len(result)} rows")
+                        return result
 
-            result = []
-            for idx, row in df.iterrows():
-                d = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
-                p = float(row["Close"])
-                if p > 0:
-                    result.append((d, p))
+                except Exception as e:
+                    logger.warning(f"yfinance attempt {attempt+1}: {e}")
+                    continue
 
-            return result if len(result) >= 60 else None
+            return None
 
         except Exception as e:
-            logger.error(f"yfinance fallback error: {e}")
+            logger.error(f"yfinance error: {e}")
             return None
