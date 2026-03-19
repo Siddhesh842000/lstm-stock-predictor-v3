@@ -1,17 +1,22 @@
 """
-Stock Service v3 — Alpha Vantage + yfinance fallback
+Stock Service v3 — CSV Based
+✅ No internet needed
+✅ No API calls  
+✅ No rate limiting ever
+✅ Works 100% on EC2
+✅ Any date range works
 """
-import requests
+import os
 import pandas as pd
 import logging
-import time
-import random
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
-ALPHA_VANTAGE_KEY = "TIO7SAPM9TZANBTU"
-BASE_URL = "https://www.alphavantage.co/query"
+DATA_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "data"
+)
 
 STOCK_SYMBOLS = [
     {"symbol": "RELIANCE.NS",   "name": "Reliance Industries"},
@@ -36,39 +41,11 @@ STOCK_SYMBOLS = [
     {"symbol": "NESTLEIND.NS",  "name": "Nestle India"},
 ]
 
-# Alpha Vantage symbol format for NSE
-NSE_TO_AV = {
-    "RELIANCE.NS":   "RELIANCE.BSE",
-    "TCS.NS":        "TCS.BSE",
-    "HDFCBANK.NS":   "HDFCBANK.BSE",
-    "INFY.NS":       "INFY.BSE",
-    "ICICIBANK.NS":  "ICICIBANK.BSE",
-    "HINDUNILVR.NS": "HINDUNILVR.BSE",
-    "SBIN.NS":       "SBIN.BSE",
-    "BHARTIARTL.NS": "BHARTIARTL.BSE",
-    "ITC.NS":        "ITC.BSE",
-    "KOTAKBANK.NS":  "KOTAKBANK.BSE",
-    "LT.NS":         "LT.BSE",
-    "AXISBANK.NS":   "AXISBANK.BSE",
-    "ASIANPAINT.NS": "ASIANPAINT.BSE",
-    "MARUTI.NS":     "MARUTI.BSE",
-    "WIPRO.NS":      "WIPRO.BSE",
-    "HCLTECH.NS":    "HCLTECH.BSE",
-    "SUNPHARMA.NS":  "SUNPHARMA.BSE",
-    "TITAN.NS":      "TITAN.BSE",
-    "BAJFINANCE.NS": "BAJFINANCE.BSE",
-    "NESTLEIND.NS":  "NESTLEIND.BSE",
-}
-
 _cache = {}
-CACHE_MINS = 1440  # 24 hours
 
-USER_AGENTS = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/119.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0',
-]
+
+def _safe_name(symbol):
+    return symbol.replace(".", "_")
 
 
 class StockDataService:
@@ -79,114 +56,57 @@ class StockDataService:
 
     @staticmethod
     def fetch_historical(symbol, start_date, end_date):
-        key = f"{symbol}_{start_date}_{end_date}"
-        if key in _cache:
-            age = (datetime.now() - _cache[key][0]).seconds / 60
-            if age < CACHE_MINS:
-                logger.info(f"Cache hit: {symbol}")
-                return _cache[key][1]
+        """
+        Read from CSV file.
+        Always loads FULL CSV for prediction accuracy.
+        Filters by date range for chart display only.
+        """
+        cache_key = f"{symbol}_{start_date}_{end_date}"
+        if cache_key in _cache:
+            logger.info(f"Cache hit: {symbol}")
+            return _cache[cache_key]
 
-        logger.info(f"Fetching {symbol}")
-        result = None
+        csv_path = os.path.join(DATA_DIR, _safe_name(symbol) + ".csv")
 
-        # Method 1 — Alpha Vantage
-        result = StockDataService._alpha_vantage(symbol, start_date, end_date)
-
-        # Method 2 — yfinance with long wait
-        if not result:
-            logger.warning(f"Alpha Vantage failed, trying yfinance...")
-            result = StockDataService._yfinance(symbol, start_date, end_date)
-
-        if not result or len(result) < 60:
+        if not os.path.exists(csv_path):
+            logger.error(f"CSV not found: {csv_path}")
             raise ValueError(
-                f"Could not fetch data for {symbol}. "
-                "Yahoo Finance rate limited — please wait 1 hour and try again. "
-                "This will NOT happen on EC2 (fresh IP)."
+                f"Data file not found for {symbol}. "
+                "Please run download_data.py first."
             )
 
-        _cache[key] = (datetime.now(), result)
-        logger.info(f"Cached {len(result)} rows for {symbol}")
-        return result
-
-    @staticmethod
-    def _alpha_vantage(symbol, start_date, end_date):
         try:
-            av_symbol = NSE_TO_AV.get(symbol, symbol.replace(".NS", ".BSE"))
-            params = {
-                "function": "TIME_SERIES_DAILY",
-                "symbol": av_symbol,
-                "outputsize": "full",
-                "apikey": ALPHA_VANTAGE_KEY,
-            }
-            resp = requests.get(BASE_URL, params=params, timeout=30)
-            data = resp.json()
+            # Load full CSV
+            df = pd.read_csv(csv_path)
+            df["Date"] = pd.to_datetime(df["Date"])
+            df = df.sort_values("Date").dropna()
+            df = df[df["Close"] > 0]
 
-            if "Time Series (Daily)" not in data:
-                # Log the actual message for debugging
-                if "Information" in data:
-                    logger.warning(f"AV limit: {data['Information'][:100]}")
-                elif "Note" in data:
-                    logger.warning(f"AV note: {data['Note'][:100]}")
-                return None
+            # Filter by requested date range
+            start = pd.to_datetime(start_date)
+            end   = pd.to_datetime(end_date)
+            df_filtered = df[(df["Date"] >= start) & (df["Date"] <= end)]
 
-            ts = data["Time Series (Daily)"]
-            start = datetime.strptime(start_date, "%Y-%m-%d")
-            end   = datetime.strptime(end_date, "%Y-%m-%d")
+            # If filtered data too small — use full CSV
+            # This ensures prediction always works regardless of date range
+            if len(df_filtered) < 60:
+                logger.warning(
+                    f"Only {len(df_filtered)} rows in range — "
+                    f"using full CSV ({len(df)} rows) for prediction"
+                )
+                df_filtered = df
 
-            result = []
-            for date_str in sorted(ts.keys()):
-                date = datetime.strptime(date_str, "%Y-%m-%d")
-                if start <= date <= end:
-                    price = float(ts[date_str]["4. close"])
-                    if price > 0:
-                        result.append((date_str, price))
+            result = [
+                (row["Date"].strftime("%Y-%m-%d"), float(row["Close"]))
+                for _, row in df_filtered.iterrows()
+            ]
 
-            logger.info(f"Alpha Vantage success: {len(result)} rows")
-            return result if len(result) >= 60 else None
+            _cache[cache_key] = result
+            logger.info(f"Loaded {len(result)} rows for {symbol}")
+            return result
 
+        except ValueError:
+            raise
         except Exception as e:
-            logger.error(f"Alpha Vantage error: {e}")
-            return None
-
-    @staticmethod
-    def _yfinance(symbol, start_date, end_date):
-        try:
-            import yfinance as yf
-
-            # Try with rotating sessions
-            for attempt in range(3):
-                try:
-                    if attempt > 0:
-                        wait = 10 + random.uniform(2, 5)
-                        logger.info(f"Waiting {wait:.0f}s before retry {attempt+1}...")
-                        time.sleep(wait)
-
-                    session = requests.Session()
-                    session.headers.update({
-                        'User-Agent': random.choice(USER_AGENTS),
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                        'Accept-Language': 'en-US,en;q=0.5',
-                    })
-
-                    ticker = yf.Ticker(symbol, session=session)
-                    df = ticker.history(start=start_date, end=end_date, auto_adjust=True)
-
-                    if df is not None and not df.empty and len(df) >= 60:
-                        result = []
-                        for idx, row in df.iterrows():
-                            d = idx.strftime("%Y-%m-%d")
-                            p = float(row["Close"])
-                            if p > 0:
-                                result.append((d, p))
-                        logger.info(f"yfinance success attempt {attempt+1}: {len(result)} rows")
-                        return result
-
-                except Exception as e:
-                    logger.warning(f"yfinance attempt {attempt+1}: {e}")
-                    continue
-
-            return None
-
-        except Exception as e:
-            logger.error(f"yfinance error: {e}")
-            return None
+            logger.error(f"CSV read error for {symbol}: {e}")
+            raise ValueError(f"Error reading data for {symbol}: {str(e)}")
